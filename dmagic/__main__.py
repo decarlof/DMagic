@@ -1007,12 +1007,21 @@ def tag(args):
 
 def tag_manual(args):
     """
-    Interactively select a DM experiment and update EPICS PVs with its information.
+    Interactively pick a proposal / experiment and update EPICS PVs with its
+    information. Lets the operator override the "current" beamtime chosen by
+    `dmagic tag`.
 
-    Lists all DM experiments for the station (scheduling-based and manually created)
-    sorted newest first, then lets the operator choose which one to activate.
-    Useful when sneaking in a sample from a different user group, or when running
-    commissioning with no proposal in the scheduling system.
+    The pick list combines two sources:
+      * scheduled beamtimes from the current run (shifted by --set), newest
+        first — one row per GUP in the APS schedule. No DM experiment needs
+        to exist first.
+      * manual / commissioning DM experiments that have no matching schedule
+        entry — shown with a [manual] prefix.
+
+    No DM experiment is created as a side effect. If the operator picks a
+    scheduled slot that has not been through `dmagic create` yet, only the
+    EPICS PVs are updated; running `dmagic create` is still required before
+    `dmagic upload`.
 
     Parameters
     ----------
@@ -1021,62 +1030,96 @@ def tag_manual(args):
     now = datetime.datetime.today()
     log.info("Today's date: %s" % now)
 
-    exps = dm.list_experiments_by_station(args.experiment_type)
-    if not exps:
-        log.error('No DM experiments found for station %s' % args.experiment_type)
+    auth = authorize.basic(args.credentials)
+    if auth is None:
+        log.error('Could not authenticate to scheduling system')
         return
 
-    log.info('Found %d DM experiment(s) for station %s:' % (len(exps), args.experiment_type))
-    for i, e in enumerate(exps):
-        start = e.get('startDate', '?')[:10]
-        end   = e.get('endDate',   '?')[:10]
-        desc  = e.get('description', '')[:60]
-        print("  [%2d] %-35s  %s to %s  %s" % (i, e['name'], start, end, desc))
+    # Scheduled beamtimes for the current run (--set shifts the date)
+    scheduled = scheduling.list_beamtimes(auth, args)
+    sched_gups = {b['gup_number'] for b in scheduled}
+
+    # DM experiments with no matching schedule entry are "manual"
+    # (commissioning placeholders, old-run leftovers, etc.)
+    all_exps = dm.list_experiments_by_station(args.experiment_type)
+    manual_exps = []
+    for e in all_exps:
+        parts = e['name'].split('-')
+        gup   = parts[-1] if len(parts) >= 4 else '0'
+        if gup not in sched_gups:
+            manual_exps.append(e)
+
+    if not scheduled and not manual_exps:
+        log.error('No scheduled beamtimes or manual DM experiments found')
+        return
+
+    # Combined pick list: scheduled first (already sorted newest-first by
+    # list_beamtimes), then manual entries.
+    entries = []
+    for b in scheduled:
+        label = ("GUP %s - PI: %s - %s"
+                 % (b['gup_number'], b['pi_last_name'],
+                    (b.get('gup_title') or '')[:60]))
+        when = "%s to %s" % (b['start_time'][:19], b['end_time'][:19])
+        entries.append(('scheduled', b, label, when))
+    for e in manual_exps:
+        label = "[manual] %s - %s" % (e['name'], (e.get('description') or '')[:60])
+        when  = "%s to %s" % (e.get('startDate', '?')[:10],
+                              e.get('endDate',   '?')[:10])
+        entries.append(('manual', e, label, when))
+
+    log.info('Found %d entry(ies):' % len(entries))
+    for i, (_kind, _obj, label, when) in enumerate(entries):
+        print("  [%2d] %-90s  %s" % (i, label, when))
 
     while True:
         try:
-            choice = input("\nSelect experiment to tag [0-%d] or 'q' to quit: " % (
-                           len(exps) - 1)).strip()
+            choice = input("\nSelect entry to tag [0-%d] or 'q' to quit: " % (
+                           len(entries) - 1)).strip()
             if choice.lower() == 'q':
-                log.info('No experiment selected. Exiting.')
+                log.info('No entry selected. Exiting.')
                 return
             choice = int(choice)
-            if 0 <= choice < len(exps):
+            if 0 <= choice < len(entries):
                 break
-            print("Please enter a number between 0 and %d" % (len(exps) - 1))
+            print("Please enter a number between 0 and %d" % (len(entries) - 1))
         except (ValueError, EOFError):
             print("Invalid input. Please enter a number or 'q' to quit.")
 
-    exp = exps[choice]
-    log.info('Selected DM experiment: %s' % exp['name'])
+    kind, obj, _label, _when = entries[choice]
 
-    # Experiment name format: YYYY-MM-LastName-GUP
-    name_parts     = exp['name'].split('-')
-    pi_last        = name_parts[2] if len(name_parts) >= 4 else ''
-    gup_str        = name_parts[-1] if len(name_parts) >= 4 else '0'
-    proposal_title = exp.get('description', exp['name'])
-    exp_date       = exp.get('rootPath', '')
+    if kind == 'scheduled':
+        b = obj
+        gup_str        = b['gup_number']
+        pi = {
+            'firstName':   b['pi_first_name'],
+            'lastName':    b['pi_last_name'],
+            'institution': b['pi_institution'],
+            'email':       b['pi_email'],
+            'badge':       b['pi_badge'],
+        }
+        proposal_title = b.get('gup_title') or ''
+        exp_date       = b.get('year_month', '')
+        esaf_number    = b.get('esaf_number', '')
+        log.info('Selected scheduled beamtime: GUP %s, PI %s'
+                 % (gup_str, b['pi_last_name']))
+    else:
+        exp = obj
+        name_parts     = exp['name'].split('-')
+        pi_last        = name_parts[2] if len(name_parts) >= 4 else ''
+        gup_str        = name_parts[-1] if len(name_parts) >= 4 else '0'
+        proposal_title = exp.get('description', exp['name'])
+        exp_date       = exp.get('rootPath', '')
+        esaf_number    = ''
+        pi = {'firstName': '', 'lastName': pi_last, 'institution': '',
+              'email': '', 'badge': ''}
+        log.warning('Selected manual experiment %s — PI info parsed from name '
+                    '(first name, institution, email, badge will be empty)'
+                    % exp['name'])
 
-    # For non-zero GUP numbers try to pull full PI info from the scheduling system
-    pi = None
-    esaf_number = ''
-    if gup_str.isdigit() and int(gup_str) != 0:
-        try:
-            auth     = authorize.basic(args.credentials)
-            beamtime = scheduling.get_beamtime(gup_str, auth, args)
-            if beamtime is not None:
-                pi = scheduling.get_current_pi(beamtime)
-                esaf_number = str(beamtime.get('experimentId') or '')
-                log.info('Retrieved full PI info from scheduling system for GUP %s' % gup_str)
-        except Exception as e:
-            log.warning('Could not retrieve PI info from scheduling system: %s' % str(e))
-
-    if pi is None:
-        log.warning('Using PI info parsed from DM experiment name (first name, institution, email, badge will be empty)')
-        pi = {'firstName': '', 'lastName': pi_last, 'institution': '', 'email': '', 'badge': ''}
-
-    esaf_doi = dm.get_esaf_doi(esaf_number)
-    _update_tag_pvs(args, pi, gup_str, proposal_title, exp_date, esaf_number, esaf_doi or '')
+    esaf_doi = dm.get_esaf_doi(esaf_number) if esaf_number else None
+    _update_tag_pvs(args, pi, gup_str, proposal_title, exp_date,
+                    esaf_number, esaf_doi or '')
 
 
 def main():
